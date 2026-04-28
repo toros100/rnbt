@@ -38,6 +38,21 @@ func testUnmarshalHelper[H any](t *testing.T, data []byte, expectedName string, 
 	if !cmp.Equal(*dst, expectedVal) {
 		t.Fatalf("unmarshaling did not produce expected value: %v", cmp.Diff(*dst, expectedVal))
 	}
+}
+
+// TODO:
+// unmarshals data into a fresh *H with UnmarshalNBT and expects the given error (w.r.t. errors.Is)
+// the tags name is ignored (but must be present in data)
+func testUnmarshalExpectErrHelper[H any](t *testing.T, data []byte, expectedErr error) {
+	t.Helper()
+
+	dst := new(H)
+
+	_, _, err := UnmarshalNBT(dst, data)
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected err %v, but found %v", expectedErr, err)
+	}
 
 }
 

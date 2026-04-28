@@ -2,7 +2,6 @@ package rnbt
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -11,68 +10,99 @@ import (
 	"github.com/toros100/easynbt/nbt"
 )
 
-var ErrUnexpectedType = errors.New("unexpected type")
-var ErrDuplicateValue = errors.New("duplicate value for field")
-var ErrMissingValue = errors.New("missing value for field")
-var ErrUnexportedField = errors.New("unexported field")
-
-const unmarshalPayloadMethod = "UnmarshalPayload"
-const tagTypeMethod = "TagType"
-
-var unmarshalerInterface = reflect.TypeFor[nbt.Unmarshaler]()
-
-func callUnmarshalPayload(rv reflect.Value, data []byte) (k int, err error) {
-	up := rv.MethodByName(unmarshalPayloadMethod)
-	if !up.IsValid() {
-		panic(fmt.Sprintf("unexpected value: method %s not found on type %s", unmarshalPayloadMethod, rv.Type().String()))
-	}
-
-	ret := up.Call([]reflect.Value{reflect.ValueOf(data)})
-
-	k = int(ret[0].Int())
-	if ret[1].IsNil() {
-		err = nil
-	} else {
-		err = ret[1].Interface().(error)
-	}
-	return k, err
-}
-
-func callTagType(rv reflect.Value) byte {
-	tt := rv.MethodByName(tagTypeMethod)
-	if !tt.IsValid() {
-		panic(fmt.Sprintf("unexpected value: method %s not found on type %s", tagTypeMethod, rv.Type().String()))
-	}
-
-	ret := tt.Call([]reflect.Value{})
-	return ret[0].Interface().(byte)
-}
-
-func implementsUnmarshaler(t reflect.Type) bool {
-	return t.Implements(unmarshalerInterface)
+type field struct {
+	val      reflect.Value
+	tagType  byte
+	found    bool
+	name     string
+	optional bool
+	okField  reflect.Value
 }
 
 func isNamed(t reflect.Type) bool {
+	// t.Name() != "" is not appropriate for detecting named types:
+	// it is non-empty for "defined" types, but string or int count as such
 	return t.PkgPath() != ""
 }
 
-func unmarshalPayload(rv reflect.Value, data []byte) (int, error) {
+func UnmarshalNBT(a any, data []byte) (string, int, error) {
 
+	typ := reflect.TypeOf(a)
+	if typ.Kind() != reflect.Pointer {
+		return "", 0, fmt.Errorf("%w: %s is not a pointer type", ErrUnexpectedType, typ.String())
+	}
+
+	if len(data) == 0 {
+		return "", 0, nbt.ErrUnexpectedEOF
+	}
+
+	t := data[0]
+
+	tag, err := expectedTagType(typ.Elem())
+	if err != nil {
+		return "", 0, err
+	}
+
+	if tag != t || t == nbt.TagEnd {
+		return "", 0, nbt.ErrUnexpectedTag
+	}
+
+	if len(data) < 3 {
+		return "", 0, nbt.ErrUnexpectedEOF
+	}
+
+	l := int(binary.BigEndian.Uint16(data[1:]))
+	if len(data) < l+3 {
+		return "", 0, nbt.ErrUnexpectedEOF
+	}
+
+	if !utf8.Valid(data[3 : 3+l]) {
+		return "", 0, nbt.ErrInvalidUTF8
+	}
+
+	name := string(data[3 : 3+l])
+
+	k, err := unmarshalPayload(reflect.ValueOf(a).Elem(), data[3+l:])
+	return name, k + 3 + l, err
+}
+
+// TODO: decoder struct (cf. marshal.go)
+func unmarshalPayload(rv reflect.Value, data []byte) (int, error) {
 	if !rv.CanAddr() {
+		// TODO: maybe panic is appropriate here
 		return 0, fmt.Errorf("%w: %v not addressable", ErrUnexpectedType, rv.Type().String())
 	}
 
+	// assumption: rv.CanSet() == true
+	// because unmarshalPayload is not called with rv obtained from an unexported
+	// struct field, rv.CanAddr() is sufficient to guarantee rv.CanSet()
+
 	typ := rv.Type()
 
-	if typ.Kind() == reflect.Pointer && implementsUnmarshaler(rv.Type()) {
+	if typ.Kind() == reflect.Pointer {
+
+		elem := typ.Elem()
+
+		if !isNamed(elem) {
+			// matching easynbt
+			return 0, fmt.Errorf("%w: pointer to non-named type", ErrUnexpectedType)
+		}
+
 		if rv.IsNil() {
 			rv.Set(reflect.New(typ.Elem()))
 		}
-		return callUnmarshalPayload(rv, data)
+
+		if unm, ok := reflect.TypeAssert[nbt.Unmarshaler](rv); ok {
+			return unm.UnmarshalPayload(data)
+		} else {
+			return unmarshalPayload(rv.Elem(), data)
+		}
 	}
 
-	if typ.Kind() != reflect.Pointer && implementsUnmarshaler(reflect.PointerTo(typ)) {
-		return callUnmarshalPayload(rv.Addr(), data)
+	if typ.Kind() != reflect.Pointer {
+		if unm, ok := reflect.TypeAssert[nbt.Unmarshaler](rv.Addr()); ok {
+			return unm.UnmarshalPayload(data)
+		}
 	}
 
 	if isKnownPrimitive(rv) {
@@ -87,15 +117,6 @@ func unmarshalPayload(rv reflect.Value, data []byte) (int, error) {
 	default:
 		return 0, fmt.Errorf("%w: %s", ErrUnexpectedType, rv.Type().String())
 	}
-}
-
-type field struct {
-	val      reflect.Value
-	tagType  byte
-	found    bool
-	name     string
-	optional bool
-	okField  reflect.Value
 }
 
 func unmarshalList(rv reflect.Value, data []byte) (int, error) {
@@ -141,7 +162,6 @@ func unmarshalList(rv reflect.Value, data []byte) (int, error) {
 	}
 
 	return off, nil
-
 }
 
 func unmarshalStruct(rv reflect.Value, data []byte) (int, error) {
@@ -150,6 +170,9 @@ func unmarshalStruct(rv reflect.Value, data []byte) (int, error) {
 	}
 	t := rv.Type()
 	fields := make(map[string]*field, 0)
+	// struct info should be cached, only needs to be checked once per struct type
+	// e.g. map[reflect.Type]map[string]*field
+	// (assuming exit on first error)
 
 	for i := range rv.NumField() {
 		f := rv.Field(i)
@@ -162,11 +185,12 @@ func unmarshalStruct(rv reflect.Value, data []byte) (int, error) {
 		}
 
 		if ft.Anonymous {
+			// maybe panic instead
 			return 0, fmt.Errorf("%w: anonymous field", ErrUnexpectedType)
 		}
 
 		if !ft.IsExported() {
-			// TODO: option to ignore unexported fields
+			// TODO: option to just ignore unexported fields?
 			return 0, fmt.Errorf("%w: unexported field", ErrUnexpectedType)
 		}
 
@@ -292,8 +316,10 @@ func unmarshalStruct(rv reflect.Value, data []byte) (int, error) {
 
 func expectedTagType(t reflect.Type) (byte, error) {
 	if isNamed(t) {
-		if implementsUnmarshaler(reflect.PointerTo(t)) {
-			return callTagType(reflect.Zero(reflect.PointerTo(t))), nil
+		// should do this via the reflect.Value, or at least cache results
+		ptr := reflect.Zero(reflect.PointerTo(t))
+		if unm, ok := reflect.TypeAssert[nbt.Unmarshaler](ptr); ok {
+			return unm.TagType(), nil
 		}
 	}
 	switch t.Kind() {
@@ -316,8 +342,9 @@ func expectedTagType(t reflect.Type) (byte, error) {
 	case reflect.Slice:
 		return nbt.TagList, nil
 	case reflect.Pointer:
-		if implementsUnmarshaler(t) {
-			return callTagType(reflect.Zero(t)), nil
+		ptr := reflect.Zero(t)
+		if unm, ok := reflect.TypeAssert[nbt.Unmarshaler](ptr); ok {
+			return unm.TagType(), nil
 		} else {
 			return 0, fmt.Errorf("%w: unexpected pointer type %s", ErrUnexpectedType, t.String())
 		}
@@ -326,7 +353,11 @@ func expectedTagType(t reflect.Type) (byte, error) {
 	}
 }
 
+// isKnownPrimitive returns true iff rv represents a primitive NBT payload
 func isKnownPrimitive(rv reflect.Value) bool {
+	// WARN: checking whether rv implements nbt.Unmarshaler (and then dispatching the method call)
+	// needs to be done BEFORE this check, because this one does not technically exclude the type being "named"
+	// (as in PktPath != "")
 	switch rv.Kind() {
 	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Float32, reflect.Float64, reflect.String:
 		return true
@@ -337,6 +368,7 @@ func isKnownPrimitive(rv reflect.Value) bool {
 
 func unmarshalPrimitive(rv reflect.Value, data []byte) (int, error) {
 	// may only be called if isKnownPrimitive(rv) == true
+
 	switch rv.Kind() {
 	case reflect.Int8:
 		if len(data) < 1 {
@@ -390,48 +422,7 @@ func unmarshalPrimitive(rv reflect.Value, data []byte) (int, error) {
 		rv.SetString(string(data[2 : 2+l]))
 		return 2 + l, nil
 	default:
-		// should be unreachable
-		panic("programmer error: type is not a known primitive")
+		// must have isKnownPrimitive(rv) == false
+		panic("expected known primitive")
 	}
-}
-
-func UnmarshalNBT(a any, data []byte) (string, int, error) {
-
-	typ := reflect.TypeOf(a)
-	if typ.Kind() != reflect.Pointer {
-		return "", 0, fmt.Errorf("%w: %s is not a pointer type", ErrUnexpectedType, typ.String())
-	}
-
-	if len(data) == 0 {
-		return "", 0, nbt.ErrUnexpectedEOF
-	}
-
-	t := data[0]
-
-	tag, err := expectedTagType(typ.Elem())
-	if err != nil {
-		return "", 0, err
-	}
-
-	if tag != t || t == nbt.TagEnd {
-		return "", 0, nbt.ErrUnexpectedTag
-	}
-
-	if len(data) < 3 {
-		return "", 0, nbt.ErrUnexpectedEOF
-	}
-
-	l := int(binary.BigEndian.Uint16(data[1:]))
-	if len(data) < l+3 {
-		return "", 0, nbt.ErrUnexpectedEOF
-	}
-
-	if !utf8.Valid(data[3 : 3+l]) {
-		return "", 0, nbt.ErrInvalidUTF8
-	}
-
-	name := string(data[3 : 3+l])
-
-	k, err := unmarshalPayload(reflect.ValueOf(a).Elem(), data[3+l:])
-	return name, k + 3 + l, err
 }
